@@ -655,3 +655,75 @@ pub def publication_verifier_rejects_empty_mapped_domain: test::Test = test::sho
     },
     "mapped domain dimension requires canonical values"
 );
+
+type PlainDeviceId = struct(String);
+@s::entity_by("PubDevice")
+type PubDeviceById = struct(PlainDeviceId);
+@s::entity_by("PubDevice")
+type PubDeviceBySerial = struct(String);
+
+@s::subject("PubDevice", "id")
+@s::dataset("pub_device", "pub_devices", ["id"])
+type PubDeviceRow = struct {
+    id: PubDeviceById,
+    serial_identity: PubDeviceBySerial,
+    parent_ref: Option(s::Reference(PubDeviceById))
+};
+
+def pub_device_payload: edsl::PreparedPayload = s::payload(
+    "publication-unannotated-identity-ref",
+    [PubDeviceRow.type],
+    profile
+);
+
+pub def unannotated_identity_and_reference_dimensions_keep_declared_nominal_types: test::Test = verify(
+    fn() {
+        let contract = codec::decode@[p::Contract](p::prepare(pub_device_payload, "lab", []).contract).unwrap!();
+        let members = contract.datasets[0].members;
+        let storage = intent::ResultType::String;
+        let id_ref = typed_query::type_ref(PubDeviceById.type, storage);
+        let serial_ref = typed_query::type_ref(PubDeviceBySerial.type, storage);
+        let parent_ref = typed_query::type_ref(s::Reference(PubDeviceById).type, storage);
+        let member_ok = fn(id: String, logical: String, nullable: Bool) {
+            array::any(
+                members,
+                fn(m) {
+                    m.id == id && m.logical == logical && m.storage == storage && m.nullable == nullable
+                }
+            )
+        };
+        let type_published = fn(logical: String) {
+            array::any(
+                contract.types,
+                fn(t) {
+                    t.logical == logical && t.storage == storage
+                }
+            )
+        };
+        member_ok("id", id_ref.logical, False) &&
+        member_ok("serial_identity", serial_ref.logical, False) &&
+        member_ok("parent_ref", parent_ref.logical, True) &&
+        type_published(id_ref.logical) &&
+        type_published(serial_ref.logical) &&
+        type_published(parent_ref.logical)
+    }
+);
+
+pub def publication_verifier_rejects_degraded_column_dimension: test::Test = test::should_fail_with(
+    fn() {
+        let degraded = pub_device_payload <~ {
+            dimensions: array::map(
+                pub_device_payload.dimensions,
+                fn(d) {
+                    if d.id == "id" {
+                        d <~ {value_type: PlainDeviceId.type}
+                    } else {
+                        d
+                    }
+                }
+            )
+        };
+        p::prepare(degraded, "lab", [])
+    },
+    "published column dimension degraded from entity declared type"
+);

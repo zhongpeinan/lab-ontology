@@ -462,15 +462,50 @@ def anchor_column: Fn(g::Node) -> Int = fn(node) {
         g::Node::Identity(input) => input.column.index,
     }
 };
+def declared_column_type: Fn(edsl::EntityEntry, edsl::FieldEntry, Type) -> Type = fn(
+    entity,
+    field,
+    fallback
+) {
+    let raw = match m::field_info(entity.entity_type, field.name) {
+        Some(info) => info.ty,
+        None => fallback
+    };
+    if field.nullable && td::kind(raw) == td::TypeDescKind::Enum {
+        match array::find(
+            td::variants(raw),
+            fn(v) {
+                v.name == "Some"
+            }
+        ) {
+            Some(variant) => match variant.payload {
+                Some(inner) => inner,
+                None => raw
+            },
+            None => raw
+        }
+    } else {
+        raw
+    }
+};
 def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = fn(entity, member) {
     let field = entity.fields[anchor_column(member.node)];
     let node = physical_node(member.node, entity.fields);
-    let effective_value = if edsl::resolved_identity_of(entity.entity_type, member.id) != None {
+    let resolved_identity = edsl::resolved_identity_of(entity.entity_type, member.id) != None;
+    let physical_value = if resolved_identity {
         String.type
     } else {
         member.value
     };
-    let storage = g::representation(effective_value);
+    let logical_value = if resolved_identity {
+        String.type
+    } else {
+        match member.node {
+            g::Node::Column(_) => declared_column_type(entity, field, member.value),
+            _ => member.value,
+        }
+    };
+    let storage = g::representation(physical_value);
     let output = if storage == String.type {
         edsl::OutputType::Text
     } else if storage == Int.type {
@@ -480,9 +515,9 @@ def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = 
     } else {
         edsl::OutputType::Number
     };
-    let input = if let Some(role) = scalars::time_role(effective_value) {
+    let input = if let Some(role) = scalars::time_role(physical_value) {
         scalars::input_kind(role)
-    } else if effective_value == scalars::Ipv4.type {
+    } else if physical_value == scalars::Ipv4.type {
         edsl::FilterInputKind::Ipv4
     } else if storage == String.type {
         edsl::FilterInputKind::Text
@@ -522,21 +557,21 @@ def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = 
                 }
             )
         },
-        value_type: effective_value,
+        value_type: logical_value,
         kind: match member.node {
             g::Node::UtcBucket(bucket) => edsl::DimensionKind::UtcBucket(
                 {id: member.id, unit: bucket.unit}
             ),
             _ => edsl::DimensionKind::Scalar,
         },
-        ty: if let Some(role) = scalars::time_role(effective_value) {
+        ty: if let Some(role) = scalars::time_role(physical_value) {
             match role.encoding {
                 edsl::TimeEncoding::EpochMillis => "EpochMillis",
                 edsl::TimeEncoding::Rfc3339Text => "DateTimeUtc",
                 edsl::TimeEncoding::DateText => "Date",
                 edsl::TimeEncoding::LocalText => "DateTime"
             }
-        } else if effective_value == scalars::Ipv4.type {
+        } else if physical_value == scalars::Ipv4.type {
             "Ipv4"
         } else if storage == String.type {
             "Text"
@@ -556,7 +591,7 @@ def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = 
             _ => True
         },
         nullable: member.nullable,
-        comparable: match quantity::calculation_policy(effective_value) {
+        comparable: match quantity::calculation_policy(physical_value) {
             Some(ops) => array::any(ops, fn(op) { op == quantity::Calculation::Compare }),
             None => True,
         },

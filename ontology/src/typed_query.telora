@@ -183,7 +183,17 @@ type Template = struct {
 
 # Prepared SQL fields store physical types; retain the declaration's business type.
 def declared_type: Fn(edsl::EntityEntry, Int) -> Type = fn(entity, index) {
-    let ty = type_catalog::describe(entity.entity_type).fields[index].ty;
+    let field_name = entity.fields[index].name;
+    let struct_fields = type_catalog::describe(entity.entity_type).fields;
+    let ty = match array::find(
+        struct_fields,
+        fn(f) {
+            f.name == field_name
+        }
+    ) {
+        Some(f) => f.ty,
+        None => struct_fields[index].ty,
+    };
     if entity.fields[index].nullable {
         let variants = type_catalog::describe(ty).variants;
         match array::find(
@@ -1320,6 +1330,7 @@ pub use self::{
     type_ref,
     type_key,
     storage_name,
+    declared_type,
     check_type
 };
 

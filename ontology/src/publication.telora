@@ -88,7 +88,8 @@ def verify_dimension_contracts: Fn(
     array::map(
         model.dimensions,
         fn(d) {
-            let dataset_id = model.entities[d.entity].id;
+            let entity = model.entities[d.entity];
+            let dataset_id = entity.id;
             let published = match array::find(
                 catalog,
                 fn(dataset) {
@@ -123,25 +124,60 @@ def verify_dimension_contracts: Fn(
                 } else {
                     ()
                 },
-                edsl::DimensionKind::Scalar => if m.logical != expected_logical {
-                    fail!(
-                        "published scalar dimension degraded from declared nominal type",
-                        dataset_id,
-                        d.id,
-                        expected_logical,
-                        m.logical
-                    )
-                } else if expected_ty == scalars::Ipv4.type && (
-                    m.storage != intent::ResultType::String || typed_query::primary(m.logical) || m.orderable
-                ) {
-                    fail!(
-                        "published IPv4 dimension violates nominal type contract",
-                        dataset_id,
-                        d.id,
-                        m.logical
-                    )
-                } else {
-                    assert_published_type(dataset_id, d.id, expected_logical, m.storage)
+                edsl::DimensionKind::Scalar => {
+                    if !d.computed {
+                        if edsl::resolved_identity_of(entity.entity_type, d.id) != None {
+                            if expected_ty != String.type || m.logical != "String" {
+                                fail!(
+                                    "resolved identity dimension must publish as String",
+                                    dataset_id,
+                                    d.id,
+                                    m.logical
+                                )
+                            } else {
+                                ()
+                            }
+                        } else {
+                            let raw_declared = typed_query::declared_type(entity, d.field);
+                            let declared_ty = match js_codec::optional_value(raw_declared) {
+                                Some(inner) => inner,
+                                None => raw_declared,
+                            };
+                            if expected_ty != declared_ty {
+                                fail!(
+                                    "published column dimension degraded from entity declared type",
+                                    dataset_id,
+                                    d.id,
+                                    expected_ty,
+                                    declared_ty
+                                )
+                            } else {
+                                ()
+                            }
+                        }
+                    } else {
+                        ()
+                    };
+                    if m.logical != expected_logical {
+                        fail!(
+                            "published scalar dimension degraded from declared nominal type",
+                            dataset_id,
+                            d.id,
+                            expected_logical,
+                            m.logical
+                        )
+                    } else if expected_ty == scalars::Ipv4.type && (
+                        m.storage != intent::ResultType::String || typed_query::primary(m.logical) || m.orderable
+                    ) {
+                        fail!(
+                            "published IPv4 dimension violates nominal type contract",
+                            dataset_id,
+                            d.id,
+                            m.logical
+                        )
+                    } else {
+                        assert_published_type(dataset_id, d.id, expected_logical, m.storage)
+                    }
                 },
                 edsl::DimensionKind::MappedDomain(domain) => if array::length(domain.canonical_values) == 0 {
                     fail!("mapped domain dimension requires canonical values", dataset_id, d.id)
