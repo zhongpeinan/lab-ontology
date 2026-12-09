@@ -5,6 +5,9 @@ use crate::typed_query_protocol as protocol;
 use crate::intent as intent;
 use crate::ontology as edsl;
 use crate::codec_publication;
+use crate::field_type_info as info;
+use crate::js_codec as js_codec;
+use crate::scalars as scalars;
 use crate::semantic_preparation as semantic;
 use crate::world as world;
 use crate::semantic_model as semantic_model;
@@ -51,6 +54,113 @@ pub type PublicSymbols = struct {
 };
 
 def default_symbols: PublicSymbols = {datasets: [], members: [], relations: []};
+
+def verify_dimension_contracts: Fn(
+    edsl::PreparedPayload,
+    Array(typed_query::Dataset),
+    Array(typed_query::TypeRef),
+    Array(InputType)
+) -> () = fn(model, catalog, type_refs, public_types) {
+    let assert_published_type = fn(dataset_id: String, dim_id: String, logical: String, storage: intent::ResultType) {
+        if typed_query::primary(logical) {
+            ()
+        } else if !array::any(
+            type_refs,
+            fn(r) {
+                r.logical == logical && r.storage == storage
+            }
+        ) || !array::any(
+            public_types,
+            fn(t) {
+                t.logical == logical && t.storage == storage
+            }
+        ) {
+            fail!(
+                "published dimension nominal type is missing from public type catalog",
+                dataset_id,
+                dim_id,
+                logical
+            )
+        } else {
+            ()
+        }
+    };
+    array::map(
+        model.dimensions,
+        fn(d) {
+            let dataset_id = model.entities[d.entity].id;
+            let published = match array::find(
+                catalog,
+                fn(dataset) {
+                    dataset.id == dataset_id
+                }
+            ) {
+                Some(dataset) => array::find(
+                    dataset.members,
+                    fn(member) {
+                        member.kind == "dimension" && member.id == d.id
+                    }
+                ),
+                None => None,
+            };
+            let m = match published {
+                Some(member) => member,
+                None => fail!("dimension is missing from published dataset catalog", dataset_id, d.id),
+            };
+            let expected_ty = match js_codec::optional_value(d.value_type) {
+                Some(inner) => inner,
+                None => d.value_type,
+            };
+            let expected_logical = info::generate_field_type_info(info::memorizer, expected_ty).1.text;
+            match d.kind {
+                edsl::DimensionKind::UtcBucket(_) => if m.logical != typed_query::storage_name(m.storage) {
+                    fail!(
+                        "utc bucket dimension logical type must match storage",
+                        dataset_id,
+                        d.id,
+                        m.logical
+                    )
+                } else {
+                    ()
+                },
+                edsl::DimensionKind::Scalar => if m.logical != expected_logical {
+                    fail!(
+                        "published scalar dimension degraded from declared nominal type",
+                        dataset_id,
+                        d.id,
+                        expected_logical,
+                        m.logical
+                    )
+                } else if expected_ty == scalars::Ipv4.type && (
+                    m.storage != intent::ResultType::String || typed_query::primary(m.logical) || m.orderable
+                ) {
+                    fail!(
+                        "published IPv4 dimension violates nominal type contract",
+                        dataset_id,
+                        d.id,
+                        m.logical
+                    )
+                } else {
+                    assert_published_type(dataset_id, d.id, expected_logical, m.storage)
+                },
+                edsl::DimensionKind::MappedDomain(domain) => if array::length(domain.canonical_values) == 0 {
+                    fail!("mapped domain dimension requires canonical values", dataset_id, d.id)
+                } else if m.storage != intent::ResultType::String || m.logical != expected_logical {
+                    fail!(
+                        "mapped domain dimension contract mismatch",
+                        dataset_id,
+                        d.id,
+                        expected_logical,
+                        m.logical
+                    )
+                } else {
+                    assert_published_type(dataset_id, d.id, expected_logical, m.storage)
+                },
+            }
+        }
+    );
+    ()
+};
 
 def prepare_with_alignments: Fn(edsl::PreparedPayload, String, Array((String, typed_query::TypeRef)), PublicSymbols, Array(protocol::DeviceCast), Array(protocol::ProjectionAlignment)) -> Program = fn(
     model,
@@ -203,6 +313,7 @@ def prepare_with_alignments: Fn(edsl::PreparedPayload, String, Array((String, ty
             )
         ]
     );
+    verify_dimension_contracts(model, catalog, type_refs, public_types);
     let codec_module: String = codec_publication::module_source(type_refs, model);
     let cast_targets = array::map(casts, fn(cast) { protocol::cast_contract(cast, public_types) });
     let casts_digest = hash::sha256(`\{json::stringify(codec::encode(array::map(casts, protocol::cast_fingerprint)))}|\{json::stringify(codec::encode(cast_targets))}`);

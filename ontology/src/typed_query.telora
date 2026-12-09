@@ -249,13 +249,9 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
             array::map(
                 payload.dimensions,
                 fn(d) {
-                    let declared = match d.value_type {
-                        Some(value) => value,
-                        None => declared_type(payload.entities[d.entity], d.field)
-                    };
-                    let ty = match js_codec::optional_value(declared) {
+                    let ty = match js_codec::optional_value(d.value_type) {
                         Some(inner) => inner,
-                        None => declared
+                        None => d.value_type
                     };
                     let storage = intent::dimension_result_type(d);
                     {
@@ -270,10 +266,16 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                             groupable: d.groupable,
                             filters: if d.filterable { d.ops } else { [] },
                             orderable: intent::dimension_orderable(d),
-                            logical: if (d.computed && d.value_type == None) || d.utc_bucket != None {
-                                storage_name(storage)
-                            } else {
-                                info::generate_field_type_info(info::memorizer, ty).1.text
+                            logical: match d.kind {
+                                edsl::DimensionKind::UtcBucket(_) => storage_name(storage),
+                                edsl::DimensionKind::Scalar => info::generate_field_type_info(
+                                    info::memorizer,
+                                    ty
+                                ).1.text,
+                                edsl::DimensionKind::MappedDomain(_) => info::generate_field_type_info(
+                                    info::memorizer,
+                                    ty
+                                ).1.text,
                             },
                             storage,
                             nullable: d.nullable
@@ -306,8 +308,11 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                                 m.computed == None && m.row_expression == None {
                                 match array::find(payload.dimensions, fn(d) {
                                     d.entity == m.entity && d.field == m.field && d.projectable &&
-                                        !d.computed && d.fallback == None && d.utc_bucket == None &&
-                                        d.value_type == None
+                                        !d.computed && match d.kind {
+                                            edsl::DimensionKind::Scalar => True,
+                                            edsl::DimensionKind::MappedDomain(_) => False,
+                                            edsl::DimensionKind::UtcBucket(_) => False,
+                                        }
                                 }) {
                                     Some(d) => Some(d.id),
                                     None => None
@@ -538,7 +543,12 @@ def row_predicate: Fn(
                 Some(d) => d,
                 None => fail!("unknown semantic membership dimension", predicate.dimension)
             };
-            if !dimension.authorized || !dimension.filterable || dimension.canonical_values == [] ||
+            let is_mapped = match dimension.kind {
+                edsl::DimensionKind::MappedDomain(domain) => domain.canonical_values != [],
+                edsl::DimensionKind::Scalar => False,
+                edsl::DimensionKind::UtcBucket(_) => False,
+            };
+            if !dimension.authorized || !dimension.filterable || !is_mapped ||
                 (predicate.op != edsl::FilterOp::Eq && predicate.op != edsl::FilterOp::Ne) {
                 fail!(
                     "semantic comparison requires an authorized mapped equality dimension",
@@ -1231,15 +1241,19 @@ pub def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset
                         Some(value) => value,
                         None => fail!("Missing checked grouping column")
                     };
-                    if dimension.half_open || dimension.canonical_values == [] || dimension.value_type == None {
-                        None
-                    } else {
-                        let size = array::length(dimension.canonical_values) + if column.nullable { 1 } else { 0 };
-                        match bound {
-                            # Keep multiplication within the public row budget.
-                            Some(n) => if n <= 500 / size { Some(n * size) } else { None },
-                            None => None
-                        }
+                    match dimension.kind {
+                        edsl::DimensionKind::MappedDomain(domain) => if domain.half_open || domain.canonical_values == [] {
+                            None
+                        } else {
+                            let size = array::length(domain.canonical_values) + if column.nullable { 1 } else { 0 };
+                            match bound {
+                                # Keep multiplication within the public row budget.
+                                Some(n) => if n <= 500 / size { Some(n * size) } else { None },
+                                None => None
+                            }
+                        },
+                        edsl::DimensionKind::Scalar => None,
+                        edsl::DimensionKind::UtcBucket(_) => None,
                     }
                 })
             }

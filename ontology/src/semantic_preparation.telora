@@ -67,7 +67,12 @@ def role_endpoint: for(Member: codec::Encode) Fn(
         Some(entry) => entry,
         None => fail!("role endpoint requires a declared classification", dimension)
     };
-    if entry.value_type != Some(Member.type) {
+    let domain = match entry.kind {
+        edsl::DimensionKind::MappedDomain(domain) => domain,
+        edsl::DimensionKind::Scalar => fail!("role endpoint requires a declared classification", dimension),
+        edsl::DimensionKind::UtcBucket(_) => fail!("role endpoint requires a declared classification", dimension),
+    };
+    if entry.value_type != Member.type {
         fail!("role endpoint member has a different business type", dimension)
     } else if !entry.authorized || !entry.filterable || !array::any(
         entry.ops,
@@ -84,7 +89,7 @@ def role_endpoint: for(Member: codec::Encode) Fn(
         _ => fail!("role endpoint requires a unit enum member", dimension)
     };
     let declared = match array::find(
-        entry.canonical_values,
+        domain.canonical_values,
         fn(value) {
             value.id == name
         }

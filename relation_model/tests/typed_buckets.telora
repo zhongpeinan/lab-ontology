@@ -230,6 +230,8 @@ pub def bucket_profile_is_checked: test::Test = test::should_fail(
 );
 pub def prepared_bucket_contract_is_retained: test::Test = test::should_ok(
     fn() {
-        payload.dimensions[1].utc_bucket == Some({id: "epoch_day", unit: qb::UtcBucketUnit::Day})
+        payload.dimensions[1].kind == edsl::DimensionKind::UtcBucket(
+            {id: "epoch_day", unit: qb::UtcBucketUnit::Day}
+        )
     }
 );

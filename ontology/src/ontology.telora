@@ -814,13 +814,25 @@ type MeasureEntry = struct {
     row_expression: Option(MeasureExpression),
 };
 
+type MappedDomainSpec = struct {
+    half_open: Bool,
+    fallback: Option(String),
+    canonical_values: Array(CanonicalValueSpec),
+    canonical_order: Array(String),
+    canonical_aliases: Array(CanonicalAlias),
+};
+
+type DimensionKind = enum {
+    Scalar,
+    MappedDomain(MappedDomainSpec),
+    UtcBucket(UtcBucketDimensionSpec),
+};
+
 type DimensionEntry = struct {
     groupable: Bool,
-    fallback: Option(String),
-    utc_bucket: Option(UtcBucketDimensionSpec),
-    value_type: Option(Type),
+    value_type: Type,
+    kind: DimensionKind,
     ty: String,
-    half_open: Bool,
     id: String,
     entity: Int,
     field: Int,
@@ -834,9 +846,6 @@ type DimensionEntry = struct {
     filterable: Bool,
     ops: Array(FilterOp),
     input_kinds: Array(FilterInputKind),
-    canonical_values: Array(CanonicalValueSpec),
-    canonical_order: Array(String),
-    canonical_aliases: Array(CanonicalAlias),
 };
 
 type PreparedGuard = struct {
@@ -1371,63 +1380,7 @@ def filter_profile_scalars: Fn(DimensionEntry, FilterOp) -> Array(qb::ScalarFunc
     entry,
     op
 ) {
-    if is_subnet_op(op) {
-        array::concat(
-            [
-                [
-                    qb::ScalarFunction::And,
-                    qb::ScalarFunction::Ge,
-                    qb::ScalarFunction::Lt,
-                    qb::ScalarFunction::BinaryText,
-                    qb::ScalarFunction::RegexMatch
-                ],
-                if op == FilterOp::InSubnet {
-                    [qb::ScalarFunction::Eq]
-                } else {
-                    [qb::ScalarFunction::Ne, qb::ScalarFunction::Not]
-                },
-            ]
-        )
-    } else if array::length(entry.canonical_values) > 0 {
-        let multi_wire = array::any(
-            entry.canonical_values,
-            fn(value) {
-                array::length(value.wires) > 1
-            }
-        );
-        if op == FilterOp::Eq {
-            array::concat(
-                [
-                    [qb::ScalarFunction::Eq],
-                    if multi_wire {
-                        [qb::ScalarFunction::Or]
-                    } else {
-                        []
-                    }
-                ]
-            )
-        } else if op == FilterOp::Ne {
-            array::concat(
-                [
-                    [qb::ScalarFunction::Ne],
-                    if multi_wire || !entry.half_open {
-                        [qb::ScalarFunction::And]
-                    } else {
-                        []
-                    },
-                    if !entry.half_open && (multi_wire || array::length(entry.canonical_values) > 1) {
-                        [qb::ScalarFunction::Eq, qb::ScalarFunction::Or]
-                    } else if !entry.half_open {
-                        [qb::ScalarFunction::Eq]
-                    } else {
-                        []
-                    }
-                ]
-            )
-        } else {
-            fail!("canonical dimension supports only Eq or Ne", entry.id, op)
-        }
-    } else {
+    let scalar_filter_profile: Fn(FilterOp) -> Array(qb::ScalarFunction) = fn(op) {
         match op {
             FilterOp::Contains => [
                 qb::ScalarFunction::Gt,
@@ -1459,6 +1412,69 @@ def filter_profile_scalars: Fn(DimensionEntry, FilterOp) -> Array(qb::ScalarFunc
             FilterOp::Lt => [qb::ScalarFunction::Lt],
             FilterOp::Le => [qb::ScalarFunction::Le],
             _ => fail!("invalid scalar filter operation", op),
+        }
+    };
+    if is_subnet_op(op) {
+        array::concat(
+            [
+                [
+                    qb::ScalarFunction::And,
+                    qb::ScalarFunction::Ge,
+                    qb::ScalarFunction::Lt,
+                    qb::ScalarFunction::BinaryText,
+                    qb::ScalarFunction::RegexMatch
+                ],
+                if op == FilterOp::InSubnet {
+                    [qb::ScalarFunction::Eq]
+                } else {
+                    [qb::ScalarFunction::Ne, qb::ScalarFunction::Not]
+                },
+            ]
+        )
+    } else {
+        match entry.kind {
+            DimensionKind::MappedDomain(domain) => {
+                let multi_wire = array::any(
+                    domain.canonical_values,
+                    fn(value) {
+                        array::length(value.wires) > 1
+                    }
+                );
+                if op == FilterOp::Eq {
+                    array::concat(
+                        [
+                            [qb::ScalarFunction::Eq],
+                            if multi_wire {
+                                [qb::ScalarFunction::Or]
+                            } else {
+                                []
+                            }
+                        ]
+                    )
+                } else if op == FilterOp::Ne {
+                    array::concat(
+                        [
+                            [qb::ScalarFunction::Ne],
+                            if multi_wire || !domain.half_open {
+                                [qb::ScalarFunction::And]
+                            } else {
+                                []
+                            },
+                            if !domain.half_open && (multi_wire || array::length(domain.canonical_values) > 1) {
+                                [qb::ScalarFunction::Eq, qb::ScalarFunction::Or]
+                            } else if !domain.half_open {
+                                [qb::ScalarFunction::Eq]
+                            } else {
+                                []
+                            }
+                        ]
+                    )
+                } else {
+                    fail!("canonical dimension supports only Eq or Ne", entry.id, op)
+                }
+            },
+            DimensionKind::Scalar => scalar_filter_profile(op),
+            DimensionKind::UtcBucket(_) => scalar_filter_profile(op),
         }
     }
 };
@@ -1547,38 +1563,40 @@ def dimension_output_with_context: Fn(
         fail!("resolved identity requires a graph projection", entry.id)
     } else { () };
     let physical = dimension_expr(ctx, payload, entry);
-    if array::length(entry.canonical_values) == 0 {
-        physical
-    } else {
-        let unknown = match entry.fallback {
-            Some(name) => do {
-                let fallback = qb::bind(physical.0, qb::Val::String(name));
-                let empty = qb::bind(fallback.0, qb::Val::None);
-                (empty.0, qb::scalar_if(qb::is_not_null(physical.1), fallback.1, empty.1))
-            },
-            None => if entry.half_open {
-                physical
-            } else {
-                let invalid = qb::bind(physical.0, qb::Val::String(`!unmapped:\{entry.id}`));
-                let empty = qb::bind(invalid.0, qb::Val::None);
-                (empty.0, qb::scalar_if(qb::is_not_null(physical.1), invalid.1, empty.1))
-            }
-        };
-        array::fold(
-            entry.canonical_values,
-            unknown,
-            fn(state, value) {
-                let compared = canonical_known_compare_with_context(
-                    state.0,
-                    entry,
-                    physical.1,
-                    FilterOp::Eq,
-                    FilterInput::Text(value.id)
-                );
-                let label = qb::bind(compared.0, qb::Val::String(value.id));
-                (label.0, qb::scalar_if(compared.1, label.1, state.1))
-            }
-        )
+    match entry.kind {
+        DimensionKind::Scalar => physical,
+        DimensionKind::UtcBucket(_) => physical,
+        DimensionKind::MappedDomain(domain) => {
+            let unknown = match domain.fallback {
+                Some(name) => do {
+                    let fallback = qb::bind(physical.0, qb::Val::String(name));
+                    let empty = qb::bind(fallback.0, qb::Val::None);
+                    (empty.0, qb::scalar_if(qb::is_not_null(physical.1), fallback.1, empty.1))
+                },
+                None => if domain.half_open {
+                    physical
+                } else {
+                    let invalid = qb::bind(physical.0, qb::Val::String(`!unmapped:\{entry.id}`));
+                    let empty = qb::bind(invalid.0, qb::Val::None);
+                    (empty.0, qb::scalar_if(qb::is_not_null(physical.1), invalid.1, empty.1))
+                }
+            };
+            array::fold(
+                domain.canonical_values,
+                unknown,
+                fn(state, value) {
+                    let compared = canonical_known_compare_with_context(
+                        state.0,
+                        entry,
+                        physical.1,
+                        FilterOp::Eq,
+                        FilterInput::Text(value.id)
+                    );
+                    let label = qb::bind(compared.0, qb::Val::String(value.id));
+                    (label.0, qb::scalar_if(compared.1, label.1, state.1))
+                }
+            )
+        },
     }
 };
 
@@ -1909,8 +1927,13 @@ def validate_time_filter: Fn(PreparedPayload, DimensionEntry, FilterInput) -> Bo
 ) {
     let entity = payload.entities[entry.entity];
     let role = entity.fields[entry.field].time;
+    let is_utc_bucket = match entry.kind {
+        DimensionKind::UtcBucket(_) => True,
+        DimensionKind::Scalar => False,
+        DimensionKind::MappedDomain(_) => False,
+    };
     match role {
-        Some(time) => if !entry.computed || entry.utc_bucket != None {
+        Some(time) => if !entry.computed || is_utc_bucket {
             match time.encoding {
                 TimeEncoding::DateText => match input {
                     FilterInput::Date(value) => if calendar_date(value) {
@@ -1998,6 +2021,14 @@ def to_val: Fn(FilterInput) -> qb::Val = fn(input) {
     }
 };
 
+def mapped_domain_spec: Fn(DimensionEntry) -> MappedDomainSpec = fn(entry) {
+    match entry.kind {
+        DimensionKind::MappedDomain(domain) => domain,
+        DimensionKind::Scalar => fail!("canonical operation requires a mapped domain dimension", entry.id),
+        DimensionKind::UtcBucket(_) => fail!("canonical operation requires a mapped domain dimension", entry.id),
+    }
+};
+
 # Closed-domain enum filter resolution: validation precedes binding allocation
 # in ctx, and unknown values fail with the dimension id and input value.
 def canonical_compare_with_context: Fn(
@@ -2007,7 +2038,8 @@ def canonical_compare_with_context: Fn(
     FilterOp,
     FilterInput
 ) -> (qb::BuildCtx, qb::Expr) = fn(ctx, entry, base, op, input) {
-    let is_fallback = match (entry.fallback, input) {
+    let domain = mapped_domain_spec(entry);
+    let is_fallback = match (domain.fallback, input) {
         (Some(name), FilterInput::Text(value)) => name == value,
         _ => False
     };
@@ -2023,9 +2055,9 @@ def canonical_compare_with_context: Fn(
             [qb::is_not_null(base), qb::scalar(qb::ScalarFunction::Not, [known.1])]
         );
         let explicit = array::any(
-            entry.canonical_values,
+            domain.canonical_values,
             fn(value) {
-                match entry.fallback {
+                match domain.fallback {
                     Some(name) => value.id == name,
                     None => False
                 }
@@ -2057,7 +2089,7 @@ def canonical_compare_with_context: Fn(
     } else {
         match input {
             FilterInput::Unknown(raw) => do {
-                if !entry.half_open || known_wire(entry, raw) {
+                if !domain.half_open || known_wire(entry, raw) {
                     fail!(
                         "Unknown requires an unrecognized wire in a half-open domain",
                         entry.id,
@@ -2081,7 +2113,7 @@ def canonical_compare_with_context: Fn(
                 }
             },
             FilterInput::Unknowns => do {
-                if !entry.half_open {
+                if !domain.half_open {
                     fail!("Unknowns requires a half-open domain", entry.id)
                 } else if op != FilterOp::Eq && op != FilterOp::Ne {
                     fail!("half-open domain supports only Eq or Ne", entry.id, op)
@@ -2109,8 +2141,9 @@ def canonical_compare_with_context: Fn(
 };
 
 def known_wire: Fn(DimensionEntry, String) -> Bool = fn(entry, raw) {
+    let domain = mapped_domain_spec(entry);
     array::any(
-        entry.canonical_values,
+        domain.canonical_values,
         fn(value) {
             array::any(
                 value.wires,
@@ -2127,8 +2160,9 @@ def canonical_known_with_context: Fn(
     DimensionEntry,
     qb::Expr
 ) -> (qb::BuildCtx, qb::Expr) = fn(ctx, entry, base) {
+    let domain = mapped_domain_spec(entry);
     let known = array::fold(
-        entry.canonical_values,
+        domain.canonical_values,
         (ctx, None),
         fn(state, value) {
             let equal = canonical_known_compare_with_context(
@@ -2178,6 +2212,7 @@ def canonical_known_compare_with_context: Fn(
     FilterOp,
     FilterInput
 ) -> (qb::BuildCtx, qb::Expr) = fn(ctx, entry, base, op, input) {
+    let domain = mapped_domain_spec(entry);
     let id = match input {
         FilterInput::Text(value) => value,
         _ => fail!("canonical dimension requires a text business value", entry.id, input),
@@ -2186,7 +2221,7 @@ def canonical_known_compare_with_context: Fn(
         fail!("canonical dimension supports only Eq or Ne", entry.id, op)
     } else {
         let matched = match array::find(
-            entry.canonical_values,
+            domain.canonical_values,
             fn(v) {
                 v.id == id
             }
@@ -2227,11 +2262,11 @@ def canonical_known_compare_with_context: Fn(
             Some(expr) => expr,
             None => fail!("canonical value has no physical wires", entry.id, id),
         };
-        if op == FilterOp::Eq || entry.half_open || entry.fallback != None {
+        if op == FilterOp::Eq || domain.half_open || domain.fallback != None {
             (wires.0, compared)
         } else {
             let known = array::fold(
-                entry.canonical_values,
+                domain.canonical_values,
                 (wires.0, None),
                 fn(state, value) {
                     let equal = canonical_compare_with_context(
@@ -2249,7 +2284,7 @@ def canonical_known_compare_with_context: Fn(
                 }
             );
             match known.1 {
-                Some(domain) => (known.0, qb::scalar(qb::ScalarFunction::And, [compared, domain])),
+                Some(known_domain) => (known.0, qb::scalar(qb::ScalarFunction::And, [compared, known_domain])),
                 None => fail!("canonical dimension has no declared business values", entry.id),
             }
         }
@@ -2319,23 +2354,30 @@ def filter_value_on_base_with_context: Fn(
     FilterOp,
     FilterInput
 ) -> (qb::BuildCtx, qb::Expr) = fn(ctx, entry, base, op, input) {
+    let scalar_condition = fn() {
+        if is_text_op(op) && match input {
+            FilterInput::Text(_) => False,
+            _ => True
+        } {
+            fail!("text filter operation requires a text input value", entry.id)
+        } else if !filter_input_allowed(entry.input_kinds, input) {
+            fail!(
+                `invalid filter value for dimension \{entry.id}; find its Dimension key in index`,
+                entry.id
+            )
+        } else {
+            let bound = qb::bind(ctx, to_val(input));
+            open_condition_with_context(bound.0, base, op, bound.1)
+        }
+    };
     if is_subnet_op(op) {
         subnet_condition(ctx, entry, base, op, input)
-    } else if array::length(entry.canonical_values) > 0 {
-        canonical_compare_with_context(ctx, entry, base, op, input)
-    } else if is_text_op(op) && match input {
-        FilterInput::Text(_) => False,
-        _ => True
-    } {
-        fail!("text filter operation requires a text input value", entry.id)
-    } else if !filter_input_allowed(entry.input_kinds, input) {
-        fail!(
-            `invalid filter value for dimension \{entry.id}; find its Dimension key in index`,
-            entry.id
-        )
     } else {
-        let bound = qb::bind(ctx, to_val(input));
-        open_condition_with_context(bound.0, base, op, bound.1)
+        match entry.kind {
+            DimensionKind::MappedDomain(_) => canonical_compare_with_context(ctx, entry, base, op, input),
+            DimensionKind::Scalar => scalar_condition(),
+            DimensionKind::UtcBucket(_) => scalar_condition(),
+        }
     }
 };
 
@@ -2404,23 +2446,8 @@ def resolve_filters_with_context: Fn(
                 let base = computed.1;
                 let resolved = if !valid_time {
                     fail!("invalid time filter", entry.id)
-                } else if is_subnet_op(req.op) {
-                    subnet_condition(computed.0, entry, base, req.op, req.input)
-                } else if array::length(entry.canonical_values) > 0 {
-                    canonical_compare_with_context(computed.0, entry, base, req.op, req.input)
-                } else if is_text_op(req.op) && match req.input {
-                    FilterInput::Text(_) => False,
-                    _ => True
-                } {
-                    fail!("text filter operation requires a text input value", req.id)
-                } else if !filter_input_allowed(entry.input_kinds, req.input) {
-                    fail!(
-                        `invalid filter value for dimension \{req.id}; find its Dimension key in index`,
-                        req.id
-                    )
                 } else {
-                    let bound = qb::bind(computed.0, to_val(req.input));
-                    open_condition_with_context(bound.0, base, req.op, bound.1)
+                    filter_value_on_base_with_context(computed.0, entry, base, req.op, req.input)
                 };
                 let item: FilterResolution = {
                     expr: resolved.1,
@@ -4749,7 +4776,11 @@ def graph_group_is_record: Fn(EntityEntry) -> Bool = fn(entity) {
 def graph_identity_attribute: Fn(EntityEntry, DimensionEntry) -> Bool = fn(entity, dimension) {
     match entity.group_identity {
         None => False,
-        Some(_) => !dimension.computed && dimension.utc_bucket == None && graph_group_field(
+        Some(_) => !dimension.computed && match dimension.kind {
+            DimensionKind::UtcBucket(_) => False,
+            DimensionKind::Scalar => True,
+            DimensionKind::MappedDomain(_) => True,
+        } && graph_group_field(
             entity,
             dimension.field
         )
@@ -5161,51 +5192,62 @@ def graph_top_per: Fn(
                     `graph top-per rank \{spec.rank} must be a plain authorized sample dimension`,
                     spec.rank
                 )
-            } else if array::any(
-                rank.input_kinds,
-                fn(kind) {
-                    kind == FilterInputKind::Ipv4
-                }
-            ) || rank.output_type == OutputType::Boolean || (
-                rank.canonical_values != [] && rank.canonical_order == []
-            ) {
-                fail!(
-                    "graph top-per rank has no declared business ordering; choose an ordered dimension or declare order_by_itag with distinct integer tags on its enum",
-                    spec.rank
-                )
             } else {
-                let rank_field = sample_entity.fields[rank.field];
-                let owner_entity = payload.entities[owner.entity];
-                let partitions = array::map(
-                    graph_identity_columns(owner_entity, spec.owner),
-                    fn(column) {
-                        prepared_column(owner.source, column)
+                let rank_order = match rank.kind {
+                    DimensionKind::MappedDomain(domain) => if domain.canonical_values != [] && domain.canonical_order == [] {
+                        fail!(
+                            "graph top-per rank has no declared business ordering; choose an ordered dimension or declare order_by_itag with distinct integer tags on its enum",
+                            spec.rank
+                        )
+                    } else {
+                        domain.canonical_order
+                    },
+                    DimensionKind::Scalar => [],
+                    DimensionKind::UtcBucket(_) => [],
+                };
+                if array::any(
+                    rank.input_kinds,
+                    fn(kind) {
+                        kind == FilterInputKind::Ipv4
                     }
-                );
-                let physical = prepared_column(sample.source, rank_field.column);
-                let ranked = if array::length(rank.canonical_order) > 0 {
-                    let unknown = qb::bind(ctx, qb::Val::None);
-                    array::fold(
-                        array::enumerate(rank.canonical_order),
-                        (unknown.0, unknown.1),
-                        fn(state, pair) {
-                            let compared = canonical_compare_with_context(
-                                state.0,
-                                rank,
-                                physical,
-                                FilterOp::Eq,
-                                FilterInput::Text(pair.1)
-                            );
-                            let ordinal = qb::bind(
-                                compared.0,
-                                qb::Val::Int(array::length(rank.canonical_order) - pair.0)
-                            );
-                            (ordinal.0, qb::scalar_if(compared.1, ordinal.1, state.1))
-                        }
+                ) || rank.output_type == OutputType::Boolean {
+                    fail!(
+                        "graph top-per rank has no declared business ordering; choose an ordered dimension or declare order_by_itag with distinct integer tags on its enum",
+                        spec.rank
                     )
                 } else {
-                    (ctx, physical)
-                };
+                    let rank_field = sample_entity.fields[rank.field];
+                    let owner_entity = payload.entities[owner.entity];
+                    let partitions = array::map(
+                        graph_identity_columns(owner_entity, spec.owner),
+                        fn(column) {
+                            prepared_column(owner.source, column)
+                        }
+                    );
+                    let physical = prepared_column(sample.source, rank_field.column);
+                    let ranked = if array::length(rank_order) > 0 {
+                        let unknown = qb::bind(ctx, qb::Val::None);
+                        array::fold(
+                            array::enumerate(rank_order),
+                            (unknown.0, unknown.1),
+                            fn(state, pair) {
+                                let compared = canonical_compare_with_context(
+                                    state.0,
+                                    rank,
+                                    physical,
+                                    FilterOp::Eq,
+                                    FilterInput::Text(pair.1)
+                                );
+                                let ordinal = qb::bind(
+                                    compared.0,
+                                    qb::Val::Int(array::length(rank_order) - pair.0)
+                                );
+                                (ordinal.0, qb::scalar_if(compared.1, ordinal.1, state.1))
+                            }
+                        )
+                    } else {
+                        (ctx, physical)
+                    };
                 let ordering = array::concat(
                     [
                         [qb::order_by(qb::OrderKey::Expr(ranked.1), qb::Ordering::Desc)],
@@ -5229,8 +5271,9 @@ def graph_top_per: Fn(
                         ),
                     ]
                 );
-                let bound = qb::bind(ranked.0, qb::Val::Int(spec.take));
-                (bound.0, qb::partitioned_top_n_bound(partitions, ordering, bound.1))
+                    let bound = qb::bind(ranked.0, qb::Val::Int(spec.take));
+                    (bound.0, qb::partitioned_top_n_bound(partitions, ordering, bound.1))
+                }
             }
         }
     }
@@ -6176,7 +6219,12 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                         let projection = array::push(state.1,
                             qb::named_expr_item(output, `\{item.node}_\{item.dimension}`));
                         let all_joins = array::concat([state.2, joins]);
-                        if dimension.half_open {
+                        let is_half_open = match dimension.kind {
+                            DimensionKind::MappedDomain(domain) => domain.half_open,
+                            DimensionKind::Scalar => False,
+                            DimensionKind::UtcBucket(_) => False,
+                        };
+                        if is_half_open {
                             let kind = dimension_kind_with_context(next, payload, dimension);
                             (
                                 kind.0,
@@ -6222,14 +6270,20 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                                     item.dimension
                                 ),
                             };
+                            let (unordered_domain, canonical_order) = match dimension.kind {
+                                DimensionKind::MappedDomain(domain) => (
+                                    domain.canonical_values != [] && domain.canonical_order == [],
+                                    domain.canonical_order
+                                ),
+                                DimensionKind::Scalar => (False, []),
+                                DimensionKind::UtcBucket(_) => (False, []),
+                            };
                             if array::any(
                                 dimension.input_kinds,
                                 fn(kind) {
                                     kind == FilterInputKind::Ipv4
                                 }
-                            ) || dimension.output_type == OutputType::Boolean || (
-                                dimension.canonical_values != [] && dimension.canonical_order == []
-                            ) {
+                            ) || dimension.output_type == OutputType::Boolean || unordered_domain {
                                 fail!(
                                     "graph order dimension has no declared business ordering; use a plain ordered dimension or declare order_by_itag with distinct integer tags on its enum",
                                     item.node,
@@ -6246,10 +6300,10 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                                     }
                                 ) {
                                     Some(qb::SelectItem::NamedExpr(named)) => {
-                                        let ranked = if array::length(dimension.canonical_order) > 0 {
+                                        let ranked = if array::length(canonical_order) > 0 {
                                             let unknown = qb::bind(state.0, qb::Val::None);
                                             array::fold(
-                                                array::enumerate(dimension.canonical_order),
+                                                array::enumerate(canonical_order),
                                                 (unknown.0, unknown.1),
                                                 fn(rank, pair) {
                                                     let value = qb::bind(
@@ -6399,7 +6453,11 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                             item.node,
                             item.dimension
                         )
-                    } else if dimension.half_open {
+                    } else if match dimension.kind {
+                        DimensionKind::MappedDomain(domain) => domain.half_open,
+                        DimensionKind::Scalar => False,
+                        DimensionKind::UtcBucket(_) => False,
+                    } {
                         let physical = dimension_expr(measures.0, payload, dimension);
                         let known = canonical_known_with_context(physical.0, dimension, physical.1);
                         let output = dimension_output_with_context(known.0, payload, dimension);
@@ -6679,7 +6737,12 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                             item.dimension
                         ),
                     };
-                    if dimension.canonical_values == [] && !dimension.half_open && request.count == Some(
+                    let scalar_or_open = match dimension.kind {
+                        DimensionKind::MappedDomain(domain) => domain.canonical_values == [] && !domain.half_open,
+                        DimensionKind::Scalar => True,
+                        DimensionKind::UtcBucket(_) => True,
+                    };
+                    if scalar_or_open && request.count == Some(
                         request.root
                     ) && array::length(request.group_by_identity) == 0 {
                         let instance = graph_instance(built.1, item.node);
@@ -6710,27 +6773,31 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                             spec.rank
                         ),
                     };
-                    if array::length(dimension.canonical_order) > 0 {
-                        let known = graph_any_of(
-                            recognized_groups.0,
-                            payload,
-                            built.1,
-                            [
-                                {
-                                    node: spec.sample,
-                                    dimension: spec.rank,
-                                    values: array::map(
-                                        dimension.canonical_values,
-                                        fn(value) {
-                                            FilterInput::Text(value.id)
-                                        }
-                                    )
-                                }
-                            ]
-                        );
-                        (known.0, known.1)
-                    } else {
-                        (recognized_groups.0, [])
+                    match dimension.kind {
+                        DimensionKind::MappedDomain(domain) => if array::length(domain.canonical_order) > 0 {
+                            let known = graph_any_of(
+                                recognized_groups.0,
+                                payload,
+                                built.1,
+                                [
+                                    {
+                                        node: spec.sample,
+                                        dimension: spec.rank,
+                                        values: array::map(
+                                            domain.canonical_values,
+                                            fn(value) {
+                                                FilterInput::Text(value.id)
+                                            }
+                                        )
+                                    }
+                                ]
+                            );
+                            (known.0, known.1)
+                        } else {
+                            (recognized_groups.0, [])
+                        },
+                        DimensionKind::Scalar => (recognized_groups.0, []),
+                        DimensionKind::UtcBucket(_) => (recognized_groups.0, []),
                     }
                 },
                 None => (recognized_groups.0, []),
@@ -6917,6 +6984,8 @@ pub use self::{
     MeasureEntry,
     PreparedMeasurePredicate,
     MeasureExpression,
+    MappedDomainSpec,
+    DimensionKind,
     DimensionEntry,
     RelationEntry,
     PreparedGuard,
@@ -7025,8 +7094,14 @@ def prepare_local_contract: Fn(PreparedPayload) -> qb::PlanProfile = fn(payload)
                 dimension_expr(qb::build_context(), payload, entry).1
             );
             let projection = if entry.authorized && entry.projectable {
-                let required = if array::length(entry.canonical_values) > 0 {
-                    base <~ {
+                let open_required = base <~ {
+                    allowed_operators: qb::capability_union(
+                        base.allowed_operators,
+                        [qb::Operator::Filter]
+                    )
+                };
+                let required = match entry.kind {
+                    DimensionKind::MappedDomain(_) => base <~ {
                         allowed_operators: qb::capability_union(
                             base.allowed_operators,
                             [qb::Operator::Filter, qb::Operator::Bind, qb::Operator::Scalar]
@@ -7038,14 +7113,9 @@ def prepare_local_contract: Fn(PreparedPayload) -> qb::PlanProfile = fn(payload)
                                 filter_profile_scalars(entry, FilterOp::Eq)
                             )
                         )
-                    }
-                } else {
-                    base <~ {
-                        allowed_operators: qb::capability_union(
-                            base.allowed_operators,
-                            [qb::Operator::Filter]
-                        )
-                    }
+                    },
+                    DimensionKind::Scalar => open_required,
+                    DimensionKind::UtcBucket(_) => open_required,
                 };
                 [required]
             } else {

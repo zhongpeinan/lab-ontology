@@ -192,8 +192,13 @@ type MappingDescription = struct {
     fallback: Option(String)
 };
 def mapping: Fn(edsl::DimensionEntry) -> Value = fn(entry) {
+    let domain = match entry.kind {
+        edsl::DimensionKind::MappedDomain(domain) => domain,
+        edsl::DimensionKind::Scalar => fail!("field mapping requires a mapped domain dimension", entry.id),
+        edsl::DimensionKind::UtcBucket(_) => fail!("field mapping requires a mapped domain dimension", entry.id),
+    };
     let cases = array::map(
-        entry.canonical_values,
+        domain.canonical_values,
         fn(value) {
             {
                 name: value.id,
@@ -211,7 +216,7 @@ def mapping: Fn(edsl::DimensionEntry) -> Value = fn(entry) {
             }.ty!(EnumCase)
         }
     );
-    codec::encode({cases, fallback: entry.fallback}.ty!(MappingDescription))
+    codec::encode({cases, fallback: domain.fallback}.ty!(MappingDescription))
 };
 pub use self::{
     NumberRange,

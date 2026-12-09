@@ -470,6 +470,188 @@ pub def derived_dimensions_publish_nominal_integer_outputs: test::Test = verify(
         }) && array::any(members, fn(member) {
             member.id == "usable_frequency" && member.logical == frequency.logical &&
                 member.storage == storage && member.nullable
+        }) && array::any(contract.types, fn(t) {
+            t.logical == capacity.logical && t.storage == storage
+        }) && array::any(contract.types, fn(t) {
+            t.logical == frequency.logical && t.storage == storage
         })
     }
+);
+
+@s::dataset("view_sample", "view_samples", ["id"])
+type ViewSample = struct {
+    @g::exact("id")
+    id: String,
+    @g::capacity_mb_view("capacity_mb", quantity::TextMegabytes.type, DerivedCapacity.type)
+    capacity: Option(quantity::TextMegabytes),
+    @g::null_if_view("usable_frequency", DerivedFrequency.type, DerivedFrequency(-1))
+    frequency: Option(DerivedFrequency),
+    @g::ipv4_view("ip_ipv4")
+    ip: Option(String),
+    @g::utc_bucket_view("occurred_day", q::UtcBucketUnit::Day)
+    occurred_at: Option(scalars::EpochMillis),
+    @g::utc_bucket_view("created_day", q::UtcBucketUnit::Day)
+    created_at: scalars::DateTimeUtc
+};
+
+def view_profile: q::PlanProfile = profile <~ {
+    allowed_scalars: array::concat(
+        [
+            profile.allowed_scalars,
+            [
+                q::ScalarFunction::ParseCapacityMb,
+                q::ScalarFunction::Lt,
+                q::ScalarFunction::Le,
+                q::ScalarFunction::Gt,
+                q::ScalarFunction::Ge,
+                q::ScalarFunction::RegexMatch,
+                q::ScalarFunction::UtcTimeBucket(
+                    {unit: q::UtcBucketUnit::Day, encoding: q::UtcBucketEncoding::EpochMillis}
+                ),
+                q::ScalarFunction::UtcTimeBucket(
+                    {unit: q::UtcBucketUnit::Day, encoding: q::UtcBucketEncoding::DateTimeUtc}
+                )
+            ]
+        ]
+    )
+};
+def view_payload: edsl::PreparedPayload = s::payload(
+    "publication-all-views",
+    [ViewSample.type],
+    view_profile
+);
+def view_program: p::Program = p::prepare(view_payload, "lab", []);
+
+pub def all_view_constructors_publish_contracts_and_check_remote_filters: test::Test = verify(
+    fn() {
+        let contract = codec::decode@[p::Contract](view_program.contract).unwrap!();
+        let members = contract.datasets[0].members;
+        let capacity = typed_query::type_ref(DerivedCapacity.type, intent::ResultType::Int);
+        let frequency = typed_query::type_ref(DerivedFrequency.type, intent::ResultType::Int);
+        let ipv4 = typed_query::type_ref(scalars::Ipv4.type, intent::ResultType::String);
+        let member_ok = fn(id: String, logical: String, storage: intent::ResultType, nullable: Bool, orderable: Bool) {
+            array::any(
+                members,
+                fn(m) {
+                    m.id == id && m.logical == logical && m.storage == storage && m.nullable == nullable && m.orderable == orderable
+                }
+            )
+        };
+        let type_published = fn(logical: String, storage: intent::ResultType) {
+            array::any(
+                contract.types,
+                fn(t) {
+                    t.logical == logical && t.storage == storage
+                }
+            )
+        };
+        let member_symbol = fn(id: String) {
+            match array::find(members, fn(m) { m.id == id }) {
+                Some(m) => m.symbol,
+                None => fail!("missing view sample member", id),
+            }
+        };
+        let filter_query = fn(filter_expr: String, projected_id: String) {
+            parse(
+                `{"intent":{"root":"v","nodes":[{"id":"v","dataset":"lab::view_sample"}],"steps":[{"id":"f","kind":"filter","body":\{filter_expr}},{"id":"p","kind":"project","body":{"kind":"record","fields":[{"name":"id","value":{"kind":"member","node":"v","member":"\{member_symbol("id")}"}},{"name":"val","value":{"kind":"member","node":"v","member":"\{member_symbol(projected_id)}"}}]}},{"id":"o","kind":"order_by","body":{"terms":[{"direction":"Asc","value":{"kind":"output","name":"id"}}]}},{"id":"t","kind":"take","body":{"count":5}}]}}`
+            )
+        };
+        let cap_checked = p::dispatch(
+            view_program,
+            request(
+                "transform",
+                filter_query(
+                    `{"kind":"call","name":"unwrap_or","args":[{"kind":"binary","op":"<","left":{"kind":"member","node":"v","member":"\{member_symbol("capacity_mb")}"},"right":{"kind":"parameter","index":0,"input_type":"Int","nullable":false,"logical":\{json::stringify(codec::encode(capacity.logical))}}},{"kind":"parameter","index":1,"input_type":"Bool","nullable":false,"literal_false":true}]}`,
+                    "capacity_mb"
+                )
+            )
+        );
+        let freq_checked = p::dispatch(
+            view_program,
+            request(
+                "transform",
+                filter_query(
+                    `{"kind":"call","name":"unwrap_or","args":[{"kind":"binary","op":">=","left":{"kind":"member","node":"v","member":"\{member_symbol("usable_frequency")}"},"right":{"kind":"parameter","index":0,"input_type":"Int","nullable":false,"logical":\{json::stringify(codec::encode(frequency.logical))}}},{"kind":"parameter","index":1,"input_type":"Bool","nullable":false,"literal_false":true}]}`,
+                    "usable_frequency"
+                )
+            )
+        );
+        let subnet_checked = p::dispatch(
+            view_program,
+            request(
+                "transform",
+                filter_query(
+                    `{"kind":"call","name":"unwrap_or","args":[{"kind":"subnet","value":{"kind":"member","node":"v","member":"\{member_symbol("ip_ipv4")}"},"cidr":"10.4.0.0/16","negate":false},{"kind":"parameter","index":0,"input_type":"Bool","nullable":false,"literal_false":true}]}`,
+                    "ip_ipv4"
+                )
+            )
+        );
+        let ipv4_eq_checked = p::dispatch(
+            view_program,
+            request(
+                "transform",
+                filter_query(
+                    `{"kind":"call","name":"unwrap_or","args":[{"kind":"binary","op":"==","left":{"kind":"member","node":"v","member":"\{member_symbol("ip_ipv4")}"},"right":{"kind":"parameter","index":0,"input_type":"String","nullable":false,"logical":\{json::stringify(codec::encode(ipv4.logical))}}},{"kind":"parameter","index":1,"input_type":"Bool","nullable":false,"literal_false":true}]}`,
+                    "ip_ipv4"
+                )
+            )
+        );
+        let sql_of = fn(checked: Value) {
+            match field(checked, "sql") {
+                Value::String(text) => text,
+                _ => fail!("expected sql text"),
+            }
+        };
+        member_ok("capacity_mb", capacity.logical, intent::ResultType::Int, True, True) &&
+        member_ok("usable_frequency", frequency.logical, intent::ResultType::Int, True, True) &&
+        member_ok("ip_ipv4", ipv4.logical, intent::ResultType::String, True, False) &&
+        member_ok("occurred_day", "EpochMillis", intent::ResultType::EpochMillis, True, True) &&
+        member_ok("created_day", "DateTimeUtc", intent::ResultType::DateTimeUtc, False, True) &&
+        type_published(capacity.logical, intent::ResultType::Int) &&
+        type_published(frequency.logical, intent::ResultType::Int) &&
+        type_published(ipv4.logical, intent::ResultType::String) &&
+        type_published("lab::Ipv4", intent::ResultType::String) == False &&
+        array::any(contract.types, fn(t) { t.name == "lab::Ipv4" && t.logical == ipv4.logical && t.storage == intent::ResultType::String }) &&
+        string::contains(sql_of(cap_checked), "CAST(") &&
+        string::contains(sql_of(cap_checked), "< :__dari_0") &&
+        string::contains(sql_of(freq_checked), ">= :__dari_0") &&
+        string::contains(sql_of(subnet_checked), "COLLATE BINARY") &&
+        string::contains(sql_of(ipv4_eq_checked), "= :__dari_0")
+    }
+);
+
+pub def ipv4_view_union_all_ordering_is_rejected: test::Test = test::should_fail_with(
+    fn() {
+        let contract = codec::decode@[p::Contract](view_program.contract).unwrap!();
+        let ip_symbol = match array::find(contract.datasets[0].members, fn(m) { m.id == "ip_ipv4" }) {
+            Some(m) => m.symbol,
+            None => fail!("missing ip_ipv4 member"),
+        };
+        let branch = `{"root":"v","nodes":[{"id":"v","dataset":"lab::view_sample"}],"steps":[{"id":"p","kind":"project","body":{"kind":"record","fields":[{"name":"ip","value":{"kind":"member","node":"v","member":"\{ip_symbol}"}}]}}]}`;
+        let input = parse(
+            `{"intent":{"root":"v","nodes":[],"branches":[\{branch},\{branch}],"steps":[{"id":"o","kind":"order_by","body":{"terms":[{"direction":"Asc","value":{"kind":"output","name":"ip"}}]}},{"id":"t","kind":"take","body":{"count":5}}]}}`
+        );
+        p::dispatch(view_program, request("transform", input))
+    },
+    "union_all ordering requires a projected scalar with declared ordering"
+);
+
+pub def publication_verifier_rejects_empty_mapped_domain: test::Test = test::should_fail_with(
+    fn() {
+        let bad_payload = payload <~ {
+            dimensions: array::map(
+                payload.dimensions,
+                fn(d) {
+                    match d.kind {
+                        edsl::DimensionKind::MappedDomain(domain) => d <~ {
+                            kind: edsl::DimensionKind::MappedDomain(domain <~ {canonical_values: []})
+                        },
+                        _ => d,
+                    }
+                }
+            )
+        };
+        p::prepare(bad_payload, "lab", [])
+    },
+    "mapped domain dimension requires canonical values"
 );

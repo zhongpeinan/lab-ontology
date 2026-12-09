@@ -223,6 +223,20 @@ def raw_dataset: Fn(t::Declaration, edsl::EntityEntry, edsl::PreparedPayload, In
                             }
                         ),
                         fn(m) {
+                            let utc_bucket = match m.kind {
+                                edsl::DimensionKind::UtcBucket(spec) => Some(spec),
+                                edsl::DimensionKind::Scalar => None,
+                                edsl::DimensionKind::MappedDomain(_) => None,
+                            };
+                            let (canonical_values, canonical_order, half_open) = match m.kind {
+                                edsl::DimensionKind::MappedDomain(domain) => (
+                                    domain.canonical_values,
+                                    domain.canonical_order,
+                                    domain.half_open
+                                ),
+                                edsl::DimensionKind::Scalar => ([], [], False),
+                                edsl::DimensionKind::UtcBucket(_) => ([], [], False),
+                            };
                             object(
                                 [
                                     ("id", codec::encode(m.id)),
@@ -234,10 +248,10 @@ def raw_dataset: Fn(t::Declaration, edsl::EntityEntry, edsl::PreparedPayload, In
                                     ("input_kinds", codec::encode(m.input_kinds)),
                                     ("output_type", codec::encode(m.output_type)),
                                     ("computed", codec::encode(m.computed)),
-                                    ("utc_bucket", codec::encode(m.utc_bucket)),
-                                    ("canonical_values", codec::encode(m.canonical_values)),
-                                    ("canonical_order", codec::encode(m.canonical_order)),
-                                    ("half_open", codec::encode(m.half_open)),
+                                    ("utc_bucket", codec::encode(utc_bucket)),
+                                    ("canonical_values", codec::encode(canonical_values)),
+                                    ("canonical_order", codec::encode(canonical_order)),
+                                    ("half_open", codec::encode(half_open)),
                                     ("scope", codec::encode(m.scope))
                                 ]
                             )

@@ -158,7 +158,7 @@ pub def acceptance_closed_domain_mapping: test::Test = verify(
         };
         reported_parity(
             r#""select":[{"node":"s","dimension":"severity"}],"measures":[{"node":"s","measure":"cpu_mean"}],"filters":[{"node":"s","dimension":"severity","op":"Eq","value":"Critical"}]"#
-        ) && new.canonical_values == old.canonical_values && new.canonical_order == old.canonical_order && new.half_open == old.half_open
+        ) && new.kind == old.kind && new.value_type == old.value_type
     }
 );
 pub def acceptance_new_roots_publish_without_legacy_registry: test::Test = verify(

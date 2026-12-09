@@ -46,7 +46,7 @@ def lower: Fn(Value) -> Value =
 
 ## 拒绝场景
 
-- 时间桶单位 `Year`／`Quarter`／`Week`、`ZonedTimeBucket` 均显式失败；符号参数 `Expr::Parameter` 与 SQL 方言一样渲染为宿主绑定记号 `:__dari_<index>`（负索引失败），不进入出现序绑定
+- 时间桶单位 `Year`／`Quarter`／`Week`、`ZonedTimeBucket` 与 `ParseCapacityMb` 均显式失败（`ParseCapacityMb` 报 `UQL does not define checked integer parsing`）；符号参数 `Expr::Parameter` 与 SQL 方言一样渲染为宿主绑定记号 `:__dari_<index>`（负索引失败），不进入出现序绑定
 - 渲染失败通过现有带索引的批量诊断返回
 
 执行适配器必须支持所生成的 UQL 函数（含 `EpochMillisToUtc` 用到的 `timestampadd`、`timestamp_format`、`right` 与 `CAST … AS BIGINT`／`AS varchar`）、窗口函数、位置绑定和 `COLLATE binary` 文本排序规则。

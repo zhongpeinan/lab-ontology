@@ -92,16 +92,17 @@ pub def optional_domain_preserves_type_and_encoding: test::Test = verify(
             )
         );
         let value = dimension("status");
-        field.value == Status.type && field.nullable && field.storage == Int.type && value.value_type == Some(
-            Status.type
-        ) && array::length(value.canonical_values) == 2 && require(
-            array::find(
-                value.canonical_values,
-                fn(member) {
-                    member.id == "Active"
-                }
-            )
-        ).wires == [edsl::FilterInput::Int(1)]
+        field.value == Status.type && field.nullable && field.storage == Int.type && value.value_type == Status.type && match value.kind {
+            edsl::DimensionKind::MappedDomain(domain) => array::length(domain.canonical_values) == 2 && require(
+                array::find(
+                    domain.canonical_values,
+                    fn(member) {
+                        member.id == "Active"
+                    }
+                )
+            ).wires == [edsl::FilterInput::Int(1)],
+            _ => False,
+        }
     }
 );
 pub def filter_only_policy_is_preserved: test::Test = verify(
@@ -116,7 +117,7 @@ pub def same_enum_fields_keep_independent_capabilities: test::Test = verify(
     fn() {
         let other = dimension("other");
         let scope = dimension("scope");
-        array::length(payload.dimensions) == 3 && other.value_type == scope.value_type && other.projectable && !scope.projectable && other.field != scope.field && other.ops == [
+        array::length(payload.dimensions) == 3 && other.value_type == scope.value_type && other.kind == scope.kind && other.projectable && !scope.projectable && other.field != scope.field && other.ops == [
             edsl::FilterOp::Eq
         ]
     }

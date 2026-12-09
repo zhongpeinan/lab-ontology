@@ -98,7 +98,11 @@ def module_source: Fn(Array(typed::TypeRef), edsl::PreparedPayload) -> String = 
         array::filter(
             model.dimensions,
             fn(d) {
-                d.canonical_values != []
+                match d.kind {
+                    edsl::DimensionKind::MappedDomain(domain) => domain.canonical_values != [],
+                    edsl::DimensionKind::Scalar => False,
+                    edsl::DimensionKind::UtcBucket(_) => False,
+                }
             }
         ),
         (empty(), [].ty!(Array((String, Int)))),

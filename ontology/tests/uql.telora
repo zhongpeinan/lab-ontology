@@ -328,6 +328,15 @@ pub def zoned_time_bucket_is_rejected: test::Test = test::should_fail_with(
     },
     "UQL does not define region timezone buckets"
 );
+pub def parse_capacity_mb_is_rejected: test::Test = test::should_fail_with(
+    fn() {
+        uql::render_expr_with_context(
+            qb::scalar(qb::ScalarFunction::ParseCapacityMb, [id]),
+            cap.0
+        )
+    },
+    "UQL does not define checked integer parsing"
+);
 def epoch_millis: (qb::BuildCtx, qb::Expr) = qb::bind(ago_days.0, qb::Val::Int(1234567890123));
 pub def epoch_millis_to_utc_renders_utc_text: test::Test = test::should_ok(
     fn() {

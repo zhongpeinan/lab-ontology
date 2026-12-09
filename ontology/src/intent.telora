@@ -2,6 +2,7 @@ use std::seq as seq;
 use std::pipeline as pipeline;
 use crate::ontology as edsl;
 use crate::query as qb;
+use crate::scalars as scalars;
 use crate::time as time;
 use std::array as array;
 use std::blame as blame;
@@ -127,7 +128,11 @@ def dimension_input_contract: Fn(edsl::PreparedPayload, String) -> DimensionInpu
             dataset: entity.id,
             field: entity.fields[entry.field].name,
             computed: entry.computed,
-            half_open: entry.half_open,
+            half_open: match entry.kind {
+                edsl::DimensionKind::MappedDomain(domain) => domain.half_open,
+                edsl::DimensionKind::Scalar => False,
+                edsl::DimensionKind::UtcBucket(_) => False,
+            },
             input_kinds: entry.input_kinds
         }
     }
@@ -1521,7 +1526,12 @@ def result_order_dimensions: Fn(
     }
 };
 pub def dimension_orderable: Fn(edsl::DimensionEntry) -> Bool = fn(d) {
-    d.comparable && !((d.canonical_values != [] && d.canonical_order == []) || d.output_type == edsl::OutputType::Boolean || array::any(
+    let unordered_domain = match d.kind {
+        edsl::DimensionKind::MappedDomain(domain) => domain.canonical_values != [] && domain.canonical_order == [],
+        edsl::DimensionKind::Scalar => False,
+        edsl::DimensionKind::UtcBucket(_) => False,
+    };
+    d.comparable && !(unordered_domain || d.output_type == edsl::OutputType::Boolean || array::any(
             d.input_kinds,
             fn(kind) {
                 kind == edsl::FilterInputKind::Ipv4
@@ -1538,26 +1548,33 @@ def final_order_key: Fn(
         None => (ctx, expr),
         Some(d) => if !dimension_orderable(d) {
             fail!(`final order column \{column} has no declared business ordering; enum sorting requires order_by_itag and distinct integer tags`, column)
-        } else if d.canonical_order == [] {
-            (ctx, expr)
         } else {
-            let unknown = qb::bind(ctx, qb::Val::None);
-            array::fold(
-                array::enumerate(d.canonical_order),
-                (unknown.0, unknown.1),
-                fn(state, entry) {
-                    let value = qb::bind(state.0, qb::Val::String(entry.1));
-                    let rank = qb::bind(value.0, qb::Val::Int(entry.0));
-                    (
-                        rank.0,
-                        qb::scalar_if(
-                            qb::scalar(qb::ScalarFunction::Eq, [expr, value.1]),
-                            rank.1,
-                            state.1
+            let order = match d.kind {
+                edsl::DimensionKind::MappedDomain(domain) => domain.canonical_order,
+                edsl::DimensionKind::Scalar => [],
+                edsl::DimensionKind::UtcBucket(_) => [],
+            };
+            if order == [] {
+                (ctx, expr)
+            } else {
+                let unknown = qb::bind(ctx, qb::Val::None);
+                array::fold(
+                    array::enumerate(order),
+                    (unknown.0, unknown.1),
+                    fn(state, entry) {
+                        let value = qb::bind(state.0, qb::Val::String(entry.1));
+                        let rank = qb::bind(value.0, qb::Val::Int(entry.0));
+                        (
+                            rank.0,
+                            qb::scalar_if(
+                                qb::scalar(qb::ScalarFunction::Eq, [expr, value.1]),
+                                rank.1,
+                                state.1
+                            )
                         )
-                    )
-                }
-            )
+                    }
+                )
+            }
         },
     }
 };
@@ -1886,15 +1903,21 @@ def result_column: Fn(String, edsl::OutputType, Bool) -> ResultColumn = fn(name,
 # Special logical types retain their declared representation. A named value
 # domain projects canonical business IDs (String), not the physical wire type.
 def dimension_result_type: Fn(edsl::DimensionEntry) -> ResultType = fn(dimension) {
-    if array::length(dimension.canonical_values) > 0 {
-        ResultType::String
-    } else {
-        match (dimension.ty, dimension.output_type) {
-            ("DateTimeUtc", edsl::OutputType::Text) => ResultType::DateTimeUtc,
-            ("DateTime", edsl::OutputType::Text) => ResultType::DateTime,
-            ("EpochMillis", edsl::OutputType::Integer) => ResultType::EpochMillis,
-            _ => primitive_result_type(dimension.output_type),
+    let scalar_result = fn() {
+        match scalars::time_role(dimension.value_type) {
+            Some(role) => match role.encoding {
+                edsl::TimeEncoding::Rfc3339Text => ResultType::DateTimeUtc,
+                edsl::TimeEncoding::LocalText => ResultType::DateTime,
+                edsl::TimeEncoding::EpochMillis => ResultType::EpochMillis,
+                edsl::TimeEncoding::DateText => ResultType::String,
+            },
+            None => primitive_result_type(dimension.output_type),
         }
+    };
+    match dimension.kind {
+        edsl::DimensionKind::MappedDomain(_) => ResultType::String,
+        edsl::DimensionKind::Scalar => scalar_result(),
+        edsl::DimensionKind::UtcBucket(_) => scalar_result(),
     }
 };
 def measure_result_type: Fn(edsl::PreparedPayload, String) -> ResultType = fn(payload, id) {
@@ -2085,7 +2108,12 @@ def graph_columns: Fn(edsl::PreparedPayload, Value, qb::Plan, qb::BuildCtx) -> A
                     field(obj, "root")
                 )
             };
-            if dimension.half_open {
+            let is_half_open = match dimension.kind {
+                edsl::DimensionKind::MappedDomain(domain) => domain.half_open,
+                edsl::DimensionKind::Scalar => False,
+                edsl::DimensionKind::UtcBucket(_) => False,
+            };
+            if is_half_open {
                 [column, result_column(`\{name}__kind`, edsl::OutputType::Text, True)]
             } else {
                 [column]

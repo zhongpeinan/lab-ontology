@@ -710,7 +710,7 @@ def prepare_time_projection: Fn(BucketFields, Array(Node), Field) -> BucketField
         } else {
             ()
         };
-        let scalars = array::concat(
+        let required_scalars = array::concat(
             [
                 if epoch {
                     [qb::ScalarFunction::EpochMillisToUtc]
@@ -736,17 +736,12 @@ def prepare_time_projection: Fn(BucketFields, Array(Node), Field) -> BucketField
             id,
             ty: "DateTimeUtc",
             output_type: edsl::OutputType::Text,
-            utc_bucket: None,
-            value_type: None,
+            kind: edsl::DimensionKind::Scalar,
+            value_type: scalars::DateTimeUtc.type,
             computed: dimension.computed,
             filterable: False,
             ops: [],
             input_kinds: [],
-            canonical_values: [],
-            canonical_order: [],
-            canonical_aliases: [],
-            fallback: None,
-            half_open: False,
             build: fn(ctx, source) {
                 let value = dimension.build(ctx, source);
                 let utc = if epoch {
@@ -796,7 +791,7 @@ def prepare_time_projection: Fn(BucketFields, Array(Node), Field) -> BucketField
                 profile: current.payload.profile <~ {
                     allowed_scalars: qb::capability_union(
                         current.payload.profile.allowed_scalars,
-                        scalars
+                        required_scalars
                     ),
                     allowed_operators: qb::capability_union(
                         current.payload.profile.allowed_operators,
@@ -1781,14 +1776,18 @@ fn(payload, catalog, plan, cast, column) {
                         match array::find(payload.dimensions, fn(d) {
                             declared.kind == "dimension" && d.entity == owner.index && d.id == declared.id
                         }) {
-                            Some(dimension) => if dimension.half_open || dimension.canonical_values == [] || dimension.value_type == None {
-                                None
-                            } else {
-                                let fallback = match dimension.fallback {
-                                    Some(value) => value,
-                                    None => `!unmapped:\{dimension.id}`
-                                };
-                                Some(array::push(array::map(dimension.canonical_values, fn(value) { value.id }), fallback))
+                            Some(dimension) => match dimension.kind {
+                                edsl::DimensionKind::MappedDomain(domain) => if domain.half_open || domain.canonical_values == [] {
+                                    None
+                                } else {
+                                    let fallback = match domain.fallback {
+                                        Some(value) => value,
+                                        None => `!unmapped:\{dimension.id}`
+                                    };
+                                    Some(array::push(array::map(domain.canonical_values, fn(value) { value.id }), fallback))
+                                },
+                                edsl::DimensionKind::Scalar => None,
+                                edsl::DimensionKind::UtcBucket(_) => None,
                             },
                             None => None
                         }

@@ -465,7 +465,12 @@ def anchor_column: Fn(g::Node) -> Int = fn(node) {
 def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = fn(entity, member) {
     let field = entity.fields[anchor_column(member.node)];
     let node = physical_node(member.node, entity.fields);
-    let storage = g::representation(member.value);
+    let effective_value = if edsl::resolved_identity_of(entity.entity_type, member.id) != None {
+        String.type
+    } else {
+        member.value
+    };
+    let storage = g::representation(effective_value);
     let output = if storage == String.type {
         edsl::OutputType::Text
     } else if storage == Int.type {
@@ -475,9 +480,9 @@ def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = 
     } else {
         edsl::OutputType::Number
     };
-    let input = if let Some(role) = scalars::time_role(member.value) {
+    let input = if let Some(role) = scalars::time_role(effective_value) {
         scalars::input_kind(role)
-    } else if member.value == scalars::Ipv4.type {
+    } else if effective_value == scalars::Ipv4.type {
         edsl::FilterInputKind::Ipv4
     } else if storage == String.type {
         edsl::FilterInputKind::Text
@@ -508,10 +513,6 @@ def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = 
         }
     );
     {
-        utc_bucket: match member.node {
-            g::Node::UtcBucket(bucket) => Some({id: member.id, unit: bucket.unit}),
-            _ => None
-        },
         groupable: match member.node {
             g::Node::UtcBucket(_) => member.projectable,
             _ => array::any(
@@ -521,23 +522,21 @@ def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = 
                 }
             )
         },
-        value_type: if edsl::resolved_identity_of(entity.entity_type, member.id) != None {
-            Some(String.type)
-        } else {
-            match member.node {
-                g::Node::ParseCapacityMb(_) => Some(member.value),
-                g::Node::NullIf(_) => Some(member.value),
-                _ => None
-            }
+        value_type: effective_value,
+        kind: match member.node {
+            g::Node::UtcBucket(bucket) => edsl::DimensionKind::UtcBucket(
+                {id: member.id, unit: bucket.unit}
+            ),
+            _ => edsl::DimensionKind::Scalar,
         },
-        ty: if let Some(role) = scalars::time_role(member.value) {
+        ty: if let Some(role) = scalars::time_role(effective_value) {
             match role.encoding {
                 edsl::TimeEncoding::EpochMillis => "EpochMillis",
                 edsl::TimeEncoding::Rfc3339Text => "DateTimeUtc",
                 edsl::TimeEncoding::DateText => "Date",
                 edsl::TimeEncoding::LocalText => "DateTime"
             }
-        } else if member.value == scalars::Ipv4.type {
+        } else if effective_value == scalars::Ipv4.type {
             "Ipv4"
         } else if storage == String.type {
             "Text"
@@ -548,8 +547,6 @@ def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = 
         } else {
             "Number"
         },
-        half_open: False,
-        fallback: None,
         id: member.id,
         entity: entity.index,
         field: field.index,
@@ -559,7 +556,7 @@ def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = 
             _ => True
         },
         nullable: member.nullable,
-        comparable: match quantity::calculation_policy(member.value) {
+        comparable: match quantity::calculation_policy(effective_value) {
             Some(ops) => array::any(ops, fn(op) { op == quantity::Calculation::Compare }),
             None => True,
         },
@@ -570,10 +567,7 @@ def dimension_entry: Fn(edsl::EntityEntry, g::Member) -> edsl::DimensionEntry = 
         projectable: member.projectable,
         filterable: array::length(ops) > 0,
         ops,
-        input_kinds: [input],
-        canonical_values: [],
-        canonical_order: [],
-        canonical_aliases: []
+        input_kinds: [input]
     }
 };
 def domain_entry: Fn(edsl::EntityEntry, v::BindingFacts) -> edsl::DimensionEntry = fn(
@@ -595,15 +589,20 @@ def domain_entry: Fn(edsl::EntityEntry, v::BindingFacts) -> edsl::DimensionEntry
     };
     let base = dimension_entry(entity, member);
     base <~ {
-        value_type: Some(binding.definition.value),
+        value_type: binding.definition.value,
+        kind: edsl::DimensionKind::MappedDomain(
+            {
+                half_open: binding.definition.half_open,
+                fallback: binding.definition.fallback,
+                canonical_values: binding.definition.values,
+                canonical_order: binding.definition.order,
+                canonical_aliases: []
+            }
+        ),
         computed: !v::is_enum(m::field_type(entity.entity_type, binding.column.name)),
         ty: binding.definition.id,
-        half_open: binding.definition.half_open,
-        fallback: binding.definition.fallback,
         output_type: edsl::OutputType::Text,
-        input_kinds: [edsl::FilterInputKind::Text],
-        canonical_values: binding.definition.values,
-        canonical_order: binding.definition.order
+        input_kinds: [edsl::FilterInputKind::Text]
     }
 };
 # 只在 Dataset 的局部发布边界运行一次，产出可直接合并的完整信息。
